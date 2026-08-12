@@ -1,0 +1,62 @@
+{
+  "_comment": "workflow.config_file is REQUIRED for runtime construction (the AgentWorkflow facade's initialize() rejects an empty path and uses it to build the pipeline graph via graphflow::engine::JsonGraphBuilder (GraphEngine)). The API key is never stored here; read it from the OPENAI_API_KEY environment variable. Both legacy blocks (openai/agent/workflow) and claw-aligned blocks (llm/tools/skills/history/persistence) coexist: an explicit llm block takes precedence over the legacy openai block.",
+  "fake_provider": false,
+  "openai": {
+    "model": "gpt-4.1",
+    "timeout_ms": 60000,
+    "max_retries": 2,
+    "max_completion_tokens": 4096
+  },
+  "agent": {
+    "max_tool_rounds": 12,
+    "parallel_tool_calls": false,
+    "max_turns": 100,
+    "timeout_ms": 300000,
+    "max_agent_depth": 5
+  },
+  "llm": {
+    "provider": "openai",
+    "model": "gpt-4.1",
+    "base_url": "",
+    "streaming": false,
+    "prompt_caching": false,
+    "cache_ttl": "1h"
+  },
+  "tools": {
+    "permissions": true,
+    "max_concurrent": 10,
+    "timeout_ms": 120000,
+    "total_timeout_ms": 300000
+  },
+  "skills": {
+    "enabled": true,
+    "dynamic_loading": true,
+    "directory": "engine/agent/skills/skills",
+    "preload": [
+      "frontend-design",
+      "brainstorming"
+    ]
+  },
+  "history": {
+    "max_rounds": 50,
+    "auto_compact": true,
+    "compact_trigger_rounds": 50,
+    "keep_initial": 4,
+    "keep_recent": 20,
+    "frc_enabled": true,
+    "frc_keep_recent": 10,
+    "frc_trigger_turns": 5
+  },
+  "persistence": {
+    "enabled": false,
+    "directory": "",
+    "eager_flush": false
+  },
+  "system_instruction": "You are a helpful assistant that uses tools when needed.",
+  "custom_system_prompt": "",
+  "append_system_prompt": "",
+  "memory_mechanics_prompt": "",
+  "workflow": {
+    "config_file": "examples/agent_workflow.json"
+  }
+}

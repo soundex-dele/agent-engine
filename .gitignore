@@ -1,0 +1,16 @@
+build/
+build-*/
+logs/
+*.o
+*.obj
+*.exe
+*.pdb
+.vs/
+.vscode/
+sdk/python/graphflow_agent_engine/*.pyd
+sdk/python/graphflow_agent_engine/*.dll
+sdk/python/graphflow_agent_engine/*.ilk
+sdk/python/graphflow_agent_engine/*.pdb
+__pycache__/
+.pytest_cache/
+.dart_tool/

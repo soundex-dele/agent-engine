@@ -1,0 +1,389 @@
+{
+  "name": "agent-workflow",
+  "description": "Authoritative claw-aligned runtime topology. Built by GraphFlow's JsonGraphBuilder. The flow advances exclusively via FlowToken; branch routes are expressed by edge condition labels (final/error/snapshot/progress), not separate edge data types. Branch payloads ride the FlowToken event itself (finalContent for condition=final, terminalError for condition=error via a shared_ptr<FlowPayload>); snapshot/progress are payload-less. TranscriptPersistence subscribes to condition=snapshot side edges; every fallible node routes condition=error to ErrorNode; unconsumed outputs are valid.",
+  "nodes": [
+    {
+      "class": "AgentUserInputNode",
+      "id": "user_input",
+      "params": {
+        "description": "Entry point. Subscribes to SubmitRequested on agent.submit, begins a turn, publishes RequestStarted, appends the user message, and emits FlowToken (main, condition empty) and a FlowToken snapshot side edge (condition=snapshot)."
+      }
+    },
+    {
+      "class": "AgentQueryInitializationNode",
+      "id": "query_init",
+      "params": {
+        "description": "Initializes per-turn query metadata (queryId, chainId, deadline, turnCount) and emits FlowToken."
+      }
+    },
+    {
+      "class": "AgentSkillDiscoveryNode",
+      "id": "skill_discovery",
+      "params": {
+        "description": "Seeds discovered skills from preload + dynamic loading and emits FlowToken (plus a nonfatal progress side edge on load failure)."
+      }
+    },
+    {
+      "class": "AgentHistoryTrimNode",
+      "id": "history_trim",
+      "params": {
+        "description": "Trims conversation history to honor config.history.maxRounds (preserving tool-call/result pairs). Subscribes to FlowToken (both the initial pass and the loop-back from ToolHandling) and emits FlowToken."
+      }
+    },
+    {
+      "class": "AgentAutoCompactNode",
+      "id": "auto_compact",
+      "params": {
+        "description": "Compacts context when it grows large; always emits FlowToken (main, condition empty) and a FlowToken snapshot side edge (condition=snapshot) after compaction."
+      }
+    },
+    {
+      "class": "AgentFunctionResultClearingNode",
+      "id": "frc",
+      "params": {
+        "description": "Clears old tool-result content while preserving the most recent results and structural ids; emits FlowToken."
+      }
+    },
+    {
+      "class": "AgentSystemPromptAssemblyNode",
+      "id": "prompt_assembly",
+      "params": {
+        "description": "Assembles the system prompt (sections + cache control) into the turn flow context and emits FlowToken."
+      }
+    },
+    {
+      "class": "AgentClawLLMNode",
+      "id": "claw_llm",
+      "params": {
+        "description": "Resolves the claw LLM provider, builds the request, dispatches (streaming or blocking), stores the completion in the turn flow context, and emits FlowToken."
+      }
+    },
+    {
+      "class": "AgentAssistantDispatchNode",
+      "id": "assistant_dispatch",
+      "params": {
+        "description": "Appends the assistant message and routes the completion to condition=final (no calls, content stored in the turn flow context) or the main FlowToken (the complete ordered tool-call list rides in the turn flow context)."
+      }
+    },
+    {
+      "class": "AgentToolHandlingNode",
+      "id": "tool_handling",
+      "params": {
+        "description": "Processes the complete ordered tool-call response, including permissions, execution, human barriers, resume/cancel, result insertion, and history loop-back."
+      }
+    },
+    {
+      "class": "AgentFinalResponseNode",
+      "id": "final_response",
+      "params": {
+        "description": "Terminal success node. Commits the turn, publishes RequestCompleted, and advances a FlowToken snapshot side edge (condition=snapshot)."
+      }
+    },
+    {
+      "class": "AgentErrorNode",
+      "id": "error",
+      "params": {
+        "description": "Terminal failure node. Rolls back the current turn, publishes RequestFailed, and advances a FlowToken snapshot side edge (condition=snapshot)."
+      }
+    },
+    {
+      "class": "AgentTranscriptPersistenceNode",
+      "id": "transcript_persistence",
+      "params": {
+        "description": "Side-effect node that writes a transcript snapshot to disk when an AgentSnapshotEvent arrives. Non-fallible: a persistence warning never routes to ErrorNode."
+      }
+    }
+  ],
+  "paths": [
+    {
+      "name": "AgentMainFlow",
+      "description": "The linear FlowToken-driven main flow from accepted user input through query preparation, context maintenance, LLM completion, dispatch, and tool handling.",
+      "path": [
+        {
+          "id": "user_input",
+          "edge": "FlowToken"
+        },
+        {
+          "id": "query_init",
+          "edge": "FlowToken"
+        },
+        {
+          "id": "skill_discovery",
+          "edge": "FlowToken"
+        },
+        {
+          "id": "history_trim",
+          "edge": "FlowToken"
+        },
+        {
+          "id": "auto_compact",
+          "edge": "FlowToken"
+        },
+        {
+          "id": "frc",
+          "edge": "FlowToken"
+        },
+        {
+          "id": "prompt_assembly",
+          "edge": "FlowToken"
+        },
+        {
+          "id": "claw_llm",
+          "edge": "FlowToken"
+        },
+        {
+          "id": "assistant_dispatch",
+          "edge": "FlowToken"
+        },
+        {
+          "id": "tool_handling",
+          "edge": "FlowToken"
+        },
+        {
+          "id": "history_trim",
+          "edge": ""
+        }
+      ]
+    },
+    {
+      "name": "DispatchToFinal",
+      "description": "AssistantDispatchNode -> FinalResponseNode: a completion with no tool calls stores content in the turn flow context and advances a condition=final FlowToken.",
+      "path": [
+        {
+          "id": "assistant_dispatch",
+          "edge": "FlowToken",
+          "condition": "final"
+        },
+        {
+          "id": "final_response",
+          "edge": ""
+        }
+      ]
+    },
+    {
+      "name": "ToolHandlingToError",
+      "description": "ToolHandlingNode -> ErrorNode: stores the error in the turn flow context and advances a condition=error FlowToken.",
+      "path": [
+        {
+          "id": "tool_handling",
+          "edge": "FlowToken",
+          "condition": "error"
+        },
+        {
+          "id": "error",
+          "edge": ""
+        }
+      ]
+    },
+    {
+      "name": "UserInputToTranscript",
+      "description": "UserInputNode -> TranscriptPersistenceNode: a transcript snapshot is requested at turn start.",
+      "path": [
+        {
+          "id": "user_input",
+          "edge": "FlowToken",
+          "condition": "snapshot"
+        },
+        {
+          "id": "transcript_persistence",
+          "edge": ""
+        }
+      ]
+    },
+    {
+      "name": "CompactToTranscript",
+      "description": "AutoCompactNode -> TranscriptPersistenceNode: a transcript snapshot is requested after compaction.",
+      "path": [
+        {
+          "id": "auto_compact",
+          "edge": "FlowToken",
+          "condition": "snapshot"
+        },
+        {
+          "id": "transcript_persistence",
+          "edge": ""
+        }
+      ]
+    },
+    {
+      "name": "FinalToTranscript",
+      "description": "FinalResponseNode -> TranscriptPersistenceNode: a transcript snapshot is requested at terminal success.",
+      "path": [
+        {
+          "id": "final_response",
+          "edge": "FlowToken",
+          "condition": "snapshot"
+        },
+        {
+          "id": "transcript_persistence",
+          "edge": ""
+        }
+      ]
+    },
+    {
+      "name": "ErrorToTranscript",
+      "description": "ErrorNode -> TranscriptPersistenceNode: a transcript snapshot is requested at terminal failure.",
+      "path": [
+        {
+          "id": "error",
+          "edge": "FlowToken",
+          "condition": "snapshot"
+        },
+        {
+          "id": "transcript_persistence",
+          "edge": ""
+        }
+      ]
+    },
+    {
+      "name": "UserInputToError",
+      "description": "UserInputNode -> ErrorNode: any failure in user input routes to the terminal failure node.",
+      "path": [
+        {
+          "id": "user_input",
+          "edge": "FlowToken",
+          "condition": "error"
+        },
+        {
+          "id": "error",
+          "edge": ""
+        }
+      ]
+    },
+    {
+      "name": "QueryInitToError",
+      "description": "QueryInitializationNode -> ErrorNode: any failure in query initialization routes to the terminal failure node.",
+      "path": [
+        {
+          "id": "query_init",
+          "edge": "FlowToken",
+          "condition": "error"
+        },
+        {
+          "id": "error",
+          "edge": ""
+        }
+      ]
+    },
+    {
+      "name": "SkillDiscoveryToError",
+      "description": "SkillDiscoveryNode -> ErrorNode: any failure in skill discovery routes to the terminal failure node.",
+      "path": [
+        {
+          "id": "skill_discovery",
+          "edge": "FlowToken",
+          "condition": "error"
+        },
+        {
+          "id": "error",
+          "edge": ""
+        }
+      ]
+    },
+    {
+      "name": "HistoryToError",
+      "description": "HistoryTrimNode -> ErrorNode: any failure in history trim routes to the terminal failure node.",
+      "path": [
+        {
+          "id": "history_trim",
+          "edge": "FlowToken",
+          "condition": "error"
+        },
+        {
+          "id": "error",
+          "edge": ""
+        }
+      ]
+    },
+    {
+      "name": "CompactToError",
+      "description": "AutoCompactNode -> ErrorNode: any failure in compaction routes to the terminal failure node.",
+      "path": [
+        {
+          "id": "auto_compact",
+          "edge": "FlowToken",
+          "condition": "error"
+        },
+        {
+          "id": "error",
+          "edge": ""
+        }
+      ]
+    },
+    {
+      "name": "FrcToError",
+      "description": "FunctionResultClearingNode -> ErrorNode: any failure in FRC routes to the terminal failure node.",
+      "path": [
+        {
+          "id": "frc",
+          "edge": "FlowToken",
+          "condition": "error"
+        },
+        {
+          "id": "error",
+          "edge": ""
+        }
+      ]
+    },
+    {
+      "name": "PromptToError",
+      "description": "SystemPromptAssemblyNode -> ErrorNode: any failure in prompt assembly routes to the terminal failure node.",
+      "path": [
+        {
+          "id": "prompt_assembly",
+          "edge": "FlowToken",
+          "condition": "error"
+        },
+        {
+          "id": "error",
+          "edge": ""
+        }
+      ]
+    },
+    {
+      "name": "LlmToError",
+      "description": "ClawLLMNode -> ErrorNode: provider/transport failures route to the terminal failure node.",
+      "path": [
+        {
+          "id": "claw_llm",
+          "edge": "FlowToken",
+          "condition": "error"
+        },
+        {
+          "id": "error",
+          "edge": ""
+        }
+      ]
+    },
+    {
+      "name": "DispatchToError",
+      "description": "AssistantDispatchNode -> ErrorNode: any failure in dispatch routes to the terminal failure node.",
+      "path": [
+        {
+          "id": "assistant_dispatch",
+          "edge": "FlowToken",
+          "condition": "error"
+        },
+        {
+          "id": "error",
+          "edge": ""
+        }
+      ]
+    },
+    {
+      "name": "FinalResponseToError",
+      "description": "FinalResponseNode -> ErrorNode: any failure during final response routes to the terminal failure node.",
+      "path": [
+        {
+          "id": "final_response",
+          "edge": "FlowToken",
+          "condition": "error"
+        },
+        {
+          "id": "error",
+          "edge": ""
+        }
+      ]
+    }
+  ]
+}

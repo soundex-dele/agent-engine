@@ -1,0 +1,47 @@
+{
+  "fake_provider": true,
+  "openai": {
+    "model": "fake"
+  },
+  "llm": {
+    "provider": "fake",
+    "model": "fake"
+  },
+  "agent": {
+    "max_tool_rounds": 12,
+    "parallel_tool_calls": false,
+    "max_turns": 100,
+    "max_agent_depth": 5
+  },
+  "tools": {
+    "permissions": false,
+    "max_concurrent": 10,
+    "timeout_ms": 120000,
+    "total_timeout_ms": 300000
+  },
+  "skills": {
+    "enabled": true,
+    "dynamic_loading": true,
+    "directory": "",
+    "preload": []
+  },
+  "history": {
+    "max_rounds": 50,
+    "auto_compact": true,
+    "compact_trigger_rounds": 50,
+    "keep_initial": 4,
+    "keep_recent": 20,
+    "frc_enabled": true,
+    "frc_keep_recent": 10,
+    "frc_trigger_turns": 5
+  },
+  "persistence": {
+    "enabled": false,
+    "directory": "",
+    "eager_flush": false
+  },
+  "system_instruction": "You are a test assistant.",
+  "workflow": {
+    "config_file": "examples/agent_workflow.json"
+  }
+}
