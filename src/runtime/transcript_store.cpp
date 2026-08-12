@@ -70,7 +70,64 @@ bool atomicReplace(const std::string& temp, const std::string& dest) {
 }  // namespace
 
 TranscriptStore::TranscriptStore(std::string directory)
-    : m_directory(std::move(directory)) {}
+    : m_directory(std::move(directory)), m_worker([this] { run(); }) {}
+
+TranscriptStore::~TranscriptStore() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(m_queueMutex);
+        m_stopping = true;
+    }
+    m_queueCv.notify_all();
+    if (m_worker.joinable()) m_worker.join();
+}
+
+Result<bool> TranscriptStore::enqueue(TranscriptSnapshot snapshot) {
+    {
+        std::lock_guard<std::mutex> lock(m_queueMutex);
+        if (m_stopping) {
+            return Result<bool>::failure(AgentError{
+                ErrorCode::Stopped, "transcript store is stopping"});
+        }
+        // Only the newest pending snapshot for a session is useful because the
+        // destination file is a latest-state record. Coalesce queued snapshots
+        // without touching an in-flight write.
+        for (auto it = m_queue.rbegin(); it != m_queue.rend(); ++it) {
+            if (it->sessionId == snapshot.sessionId) {
+                *it = std::move(snapshot);
+                m_queueCv.notify_one();
+                return Result<bool>::success(true);
+            }
+        }
+        m_queue.push_back(std::move(snapshot));
+    }
+    m_queueCv.notify_one();
+    return Result<bool>::success(true);
+}
+
+void TranscriptStore::flush() noexcept {
+    std::unique_lock<std::mutex> lock(m_queueMutex);
+    m_drainedCv.wait(lock, [this] { return m_queue.empty() && !m_writing; });
+}
+
+void TranscriptStore::run() {
+    for (;;) {
+        TranscriptSnapshot snapshot;
+        {
+            std::unique_lock<std::mutex> lock(m_queueMutex);
+            m_queueCv.wait(lock, [this] { return m_stopping || !m_queue.empty(); });
+            if (m_stopping && m_queue.empty()) return;
+            snapshot = std::move(m_queue.front());
+            m_queue.pop_front();
+            m_writing = true;
+        }
+        (void)write(snapshot);
+        {
+            std::lock_guard<std::mutex> lock(m_queueMutex);
+            m_writing = false;
+            if (m_queue.empty()) m_drainedCv.notify_all();
+        }
+    }
+}
 
 std::mutex& TranscriptStore::mutexFor(const std::string& sessionId) {
     std::lock_guard<std::mutex> guard(m_sessionsMutex);

@@ -2,11 +2,14 @@
 #define AGENT_WORKFLOW_RUNTIME_TRANSCRIPT_STORE_H
 
 #include <cstdint>
+#include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <thread>
 
 #include <nlohmann/json.hpp>
 
@@ -67,19 +70,36 @@ struct TranscriptSnapshot {
 class TranscriptStore {
 public:
     explicit TranscriptStore(std::string directory);
+    ~TranscriptStore() noexcept;
+
+    TranscriptStore(const TranscriptStore&) = delete;
+    TranscriptStore& operator=(const TranscriptStore&) = delete;
 
     // Write a snapshot atomically. Returns success(true) on success, failure
     // (ErrorCode::Transport) on a write/replace error. Never throws.
     Result<bool> write(const TranscriptSnapshot& snapshot);
 
+    // Enqueue a snapshot for background serialization and atomic persistence.
+    // The worker drains accepted snapshots before destruction.
+    Result<bool> enqueue(TranscriptSnapshot snapshot);
+    void flush() noexcept;
+
 private:
     // Lazily allocate (under m_sessionsMutex) and return a reference to the
     // per-session mutex. The reference is stable for process lifetime.
     std::mutex& mutexFor(const std::string& sessionId);
+    void run();
 
     std::string m_directory;
     std::mutex m_sessionsMutex;
     std::unordered_map<std::string, std::unique_ptr<std::mutex>> m_sessionMutexes;
+    std::mutex m_queueMutex;
+    std::condition_variable m_queueCv;
+    std::condition_variable m_drainedCv;
+    std::deque<TranscriptSnapshot> m_queue;
+    bool m_stopping = false;
+    bool m_writing = false;
+    std::thread m_worker;
 };
 
 }  // namespace agent_engine

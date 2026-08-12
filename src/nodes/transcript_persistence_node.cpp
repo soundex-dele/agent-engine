@@ -73,7 +73,7 @@ void TranscriptPersistenceNode::handleSnapshot(FlowToken& event) {
     snapshot.status = gate().isCurrent(event.generation) ? "running"
                                                           : "cancelled";
 
-    auto r = store->write(snapshot);
+    auto r = store->enqueue(std::move(snapshot));
     if (!r.ok()) {
         // A write failure is NONFATAL: surface it as a persistence warning and
         // never route to AgentErrorNode (the node contract is non-fallible).

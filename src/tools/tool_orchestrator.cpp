@@ -43,7 +43,8 @@ bool ToolOrchestrator::execute(
 
     LOG_INFO("ToolOrchestrator", "Executing " << requests.size() << " tool requests");
 
-    auto start_time = std::chrono::system_clock::now();
+    auto start_time = std::chrono::steady_clock::now();
+    const auto deadline = start_time + m_config.total_timeout;
 
     try {
         // 分割工具请求为批次
@@ -62,7 +63,7 @@ bool ToolOrchestrator::execute(
 
             // 检查总超时
             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::system_clock::now() - start_time
+                std::chrono::steady_clock::now() - start_time
             );
             if (elapsed >= m_config.total_timeout) {
                 emitProgress(callbacks, "Tool execution timeout", "error");
@@ -82,10 +83,10 @@ bool ToolOrchestrator::execute(
             bool batchSuccess;
             if (canRunConcurrent && batch.size() > 1) {
                 LOG_INFO("ToolOrchestrator", "Batch " << (i + 1) << " will execute concurrently");
-                batchSuccess = executeConcurrent(batch, callbacks);
+                batchSuccess = executeConcurrent(batch, callbacks, deadline);
             } else {
                 LOG_INFO("ToolOrchestrator", "Batch " << (i + 1) << " will execute serially");
-                batchSuccess = executeSerial(batch, callbacks);
+                batchSuccess = executeSerial(batch, callbacks, deadline);
             }
 
             if (!batchSuccess) {
@@ -98,7 +99,7 @@ bool ToolOrchestrator::execute(
         }
 
         auto totalElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now() - start_time
+            std::chrono::steady_clock::now() - start_time
         );
         LOG_INFO("ToolOrchestrator", "All tool executions completed successfully in " << totalElapsed.count() << "ms");
         return true;
@@ -173,7 +174,8 @@ std::vector<std::vector<ToolExecutionRequest>> ToolOrchestrator::partitionReques
 
 bool ToolOrchestrator::executeSerial(
     const std::vector<ToolExecutionRequest>& requests,
-    const Callbacks& callbacks
+    const Callbacks& callbacks,
+    std::chrono::steady_clock::time_point deadline
 ) {
     LOG_DEBUG("ToolOrchestrator", "Executing " << requests.size() << " tools serially");
 
@@ -188,7 +190,16 @@ bool ToolOrchestrator::executeSerial(
         }
 
         LOG_DEBUG("ToolOrchestrator", "Serial execution: tool " << (i + 1) << "/" << requests.size());
-        auto result = executeTool(requests[i], callbacks, cancelled);
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            cancelled->store(true);
+            emitProgress(callbacks, "Tool execution timeout", "error");
+            return false;
+        }
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - now);
+        auto result = executeTool(requests[i], callbacks, cancelled,
+                                  std::min(m_config.timeout, remaining));
 
         // 发送工具结果消息
         emitToolResultMessage(callbacks, result);
@@ -211,19 +222,51 @@ bool ToolOrchestrator::executeSerial(
 
 bool ToolOrchestrator::executeConcurrent(
     const std::vector<ToolExecutionRequest>& requests,
-    const Callbacks& callbacks
+    const Callbacks& callbacks,
+    std::chrono::steady_clock::time_point deadline
 ) {
     LOG_DEBUG("ToolOrchestrator", "Executing " << requests.size() << " tools concurrently");
 
     auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    bool allSuccess = true;
+    const std::size_t limit = m_config.max_concurrent > 0
+        ? static_cast<std::size_t>(m_config.max_concurrent) : 1u;
     std::vector<std::future<ToolExecutionResult>> futures;
-    std::vector<ToolExecutionResult> results;
+    futures.reserve(std::min(limit, requests.size()));
 
     // 启动所有工具
     for (const auto& req : requests) {
+        if (futures.size() == limit) {
+            const auto now = std::chrono::steady_clock::now();
+            auto ready = std::find_if(futures.begin(), futures.end(), [](auto& f) {
+                return f.wait_for(std::chrono::milliseconds(0)) ==
+                       std::future_status::ready;
+            });
+            while (ready == futures.end() &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                ready = std::find_if(futures.begin(), futures.end(), [](auto& f) {
+                    return f.wait_for(std::chrono::milliseconds(0)) ==
+                           std::future_status::ready;
+                });
+            }
+            if (now >= deadline || ready == futures.end()) {
+                cancelled->store(true);
+                allSuccess = false;
+                break;
+            }
+            auto result = ready->get();
+            futures.erase(ready);
+            emitToolResultMessage(callbacks, result);
+            if (callbacks.on_complete) callbacks.on_complete(result);
+            if (result.is_error) allSuccess = false;
+        }
         futures.push_back(std::async(std::launch::async,
-            [this, req, callbacks, cancelled]() -> ToolExecutionResult {
-                return executeTool(req, callbacks, cancelled);
+            [this, req, callbacks, cancelled, deadline]() -> ToolExecutionResult {
+                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now());
+                return executeTool(req, callbacks, cancelled,
+                                   std::min(m_config.timeout, remaining));
             }
         ));
     }
@@ -231,8 +274,32 @@ bool ToolOrchestrator::executeConcurrent(
     LOG_DEBUG("ToolOrchestrator", "Started " << futures.size() << " concurrent tool executions");
 
     // 等待所有工具完成
-    bool allSuccess = true;
     for (size_t i = 0; i < futures.size(); ++i) {
+        auto ready = std::find_if(
+            futures.begin() + static_cast<std::ptrdiff_t>(i), futures.end(),
+            [](auto& f) {
+                return f.wait_for(std::chrono::milliseconds(0)) ==
+                       std::future_status::ready;
+            });
+        while (ready == futures.end() &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            ready = std::find_if(
+                futures.begin() + static_cast<std::ptrdiff_t>(i), futures.end(),
+                [](auto& f) {
+                    return f.wait_for(std::chrono::milliseconds(0)) ==
+                           std::future_status::ready;
+                });
+        }
+        if (ready == futures.end()) {
+            emitProgress(callbacks, "Tool execution timeout", "error");
+            cancelled->store(true);
+            allSuccess = false;
+            break;
+        }
+        if (ready != futures.end()) {
+            std::iter_swap(futures.begin() + static_cast<std::ptrdiff_t>(i), ready);
+        }
         // 检查超时
         if (futures[i].wait_for(m_config.timeout) != std::future_status::ready) {
             emitProgress(callbacks, "Tool execution timeout", "error");
@@ -242,9 +309,13 @@ bool ToolOrchestrator::executeConcurrent(
             break;
         }
 
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            cancelled->store(true);
+            allSuccess = false;
+            break;
+        }
         auto result = futures[i].get();
-        results.push_back(result);
-
         // 发送工具结果消息
         emitToolResultMessage(callbacks, result);
 
@@ -271,13 +342,21 @@ bool ToolOrchestrator::executeConcurrent(
 ToolExecutionResult ToolOrchestrator::executeTool(
     const ToolExecutionRequest& request,
     const Callbacks& callbacks,
-    std::shared_ptr<std::atomic<bool>> cancelled
+    std::shared_ptr<std::atomic<bool>> cancelled,
+    std::chrono::milliseconds timeout
 ) {
     ToolExecutionResult result;
     result.tool_use_id = request.tool_use_id;
     result.tool_name = request.tool_name;
     result.is_error = false;
     ToolExecutionContext executionContext = request.context;
+    const auto originalCancellation = executionContext.is_cancelled;
+    executionContext.is_cancelled =
+        [this, cancelled, originalCancellation, callbacks]() {
+            return m_cancelled.load() || cancelled->load() ||
+                   (originalCancellation && originalCancellation()) ||
+                   (callbacks.is_cancelled && callbacks.is_cancelled());
+        };
 
     LOG_INFO("ToolOrchestrator", "Executing tool '" << request.tool_name << "' (id: " << request.tool_use_id << ")");
 
@@ -360,7 +439,7 @@ ToolExecutionResult ToolOrchestrator::executeTool(
         );
 
         // 等待结果
-        auto toolResult = future.get(m_config.timeout);
+        auto toolResult = future.get(timeout);
 
         if (m_cancelled.load() || cancelled->load() ||
             (callbacks.is_cancelled && callbacks.is_cancelled())) {

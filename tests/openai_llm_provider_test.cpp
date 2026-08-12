@@ -62,6 +62,30 @@ private:
     std::string nextBody;
 };
 
+class StreamingMockHttpClient : public MockHttpClient {
+public:
+    agent_engine::Result<agent_engine::HttpResponse> postStream(
+        const agent_engine::HttpRequest& request,
+        StreamCallback callback) override {
+        lastStreamBody = request.body;
+        for (const auto& part : parts) {
+            if (!callback(part)) {
+                return agent_engine::Result<agent_engine::HttpResponse>::failure(
+                    agent_engine::AgentError(agent_engine::ErrorCode::Cancelled,
+                                             "stream aborted", false));
+            }
+        }
+        agent_engine::HttpResponse response;
+        response.status = status;
+        return agent_engine::Result<agent_engine::HttpResponse>::success(
+            std::move(response));
+    }
+
+    int status = 200;
+    std::vector<std::string> parts;
+    std::string lastStreamBody;
+};
+
 // Build a minimal valid OpenAI Chat Completions 200 response body.
 std::string makeOkBody(const std::string& content,
                        int prompt = 10, int completion = 5) {
@@ -181,6 +205,51 @@ TEST(OpenAILlmProviderTest, ChatStreamEmitsTwoChunks) {
     EXPECT_TRUE(sawDone);
     EXPECT_TRUE(resp.success);
     EXPECT_EQ(resp.content, "streamed content");
+}
+
+TEST(OpenAILlmProviderTest, NativeStreamEmitsIncrementalContentAndUsage) {
+    auto http = std::make_shared<StreamingMockHttpClient>();
+    NoopSleeper sleeper;
+    agent_engine::OpenAILlmProvider provider(
+        makeConfig(), std::shared_ptr<agent_engine::IHttpClient>(http), sleeper);
+    http->parts = {
+        "data: {\"model\":\"gpt-4.1\",\"choices\":[{\"delta\":{\"content\":\"Hel\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\n",
+        "data: [DONE]\n\n"};
+
+    std::vector<std::string> deltas;
+    bool done = false;
+    auto response = provider.chatStream({}, [&](const auto& chunk) {
+        if (chunk.is_done) done = true;
+        else if (!chunk.content.empty()) deltas.push_back(chunk.content);
+    });
+
+    ASSERT_TRUE(response.success);
+    EXPECT_EQ(deltas, (std::vector<std::string>{"Hel", "lo"}));
+    EXPECT_EQ(response.content, "Hello");
+    EXPECT_EQ(response.finish_reason, "stop");
+    EXPECT_EQ(response.token_usage.total_tokens, 5);
+    EXPECT_TRUE(done);
+    EXPECT_TRUE(nlohmann::json::parse(http->lastStreamBody)["stream"]);
+}
+
+TEST(OpenAILlmProviderTest, NativeStreamAccumulatesToolArguments) {
+    auto http = std::make_shared<StreamingMockHttpClient>();
+    NoopSleeper sleeper;
+    agent_engine::OpenAILlmProvider provider(
+        makeConfig(), std::shared_ptr<agent_engine::IHttpClient>(http), sleeper);
+    http->parts = {
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Shanghai\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"};
+
+    auto response = provider.chatStream({}, [](const auto&) {});
+    ASSERT_TRUE(response.success);
+    ASSERT_EQ(response.tool_calls.size(), 1u);
+    EXPECT_EQ(response.tool_calls[0].tool_name, "weather");
+    EXPECT_EQ(response.tool_calls[0].tool_call_id, "call_1");
+    EXPECT_EQ(response.tool_calls[0].tool_input, R"({"city":"Shanghai"})");
 }
 
 TEST(OpenAILlmProviderTest, CancelledContextSkipsHttpRequest) {

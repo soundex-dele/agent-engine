@@ -21,8 +21,8 @@ namespace agent_engine {
 // pair: the HTTP+retry logic and the ChatCompletionResponse ->
 // LLMProvider::Response mapping are merged into this single class.
 //
-// chatStream() is intentionally synthetic (non-streaming): it calls chat() then
-// emits one content chunk + one done chunk. Native SSE is future work.
+// chatStream() uses the Chat Completions SSE protocol and forwards text deltas
+// as they arrive while accumulating tool calls and usage into the final result.
 //
 // The API key is provided at construction time (the caller reads
 // OPENAI_API_KEY); an empty key is rejected with ErrorCode::MissingApiKey. The
@@ -72,6 +72,11 @@ private:
                             const std::string& system,
                             const std::vector<ToolDefinition>& tools,
                             const RequestContext& context);
+    Response streamAndMap(const std::vector<Message>& messages,
+                          StreamCallback callback,
+                          const std::string& system,
+                          const std::vector<ToolDefinition>& tools,
+                          const RequestContext& context);
 
     static bool isRetryableStatus(int status);
     static std::chrono::milliseconds retryDelay(const HttpResponse& response,

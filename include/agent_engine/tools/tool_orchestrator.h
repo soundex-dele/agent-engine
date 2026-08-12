@@ -9,6 +9,7 @@
 #include <future>
 #include <atomic>
 #include <mutex>
+#include <chrono>
 
 namespace agent_engine {
 
@@ -142,7 +143,8 @@ private:
      */
     bool executeSerial(
         const std::vector<ToolExecutionRequest>& requests,
-        const Callbacks& callbacks
+        const Callbacks& callbacks,
+        std::chrono::steady_clock::time_point deadline
     );
 
     /**
@@ -150,7 +152,8 @@ private:
      */
     bool executeConcurrent(
         const std::vector<ToolExecutionRequest>& requests,
-        const Callbacks& callbacks
+        const Callbacks& callbacks,
+        std::chrono::steady_clock::time_point deadline
     );
 
     /**
@@ -159,7 +162,8 @@ private:
     ToolExecutionResult executeTool(
         const ToolExecutionRequest& request,
         const Callbacks& callbacks,
-        std::shared_ptr<std::atomic<bool>> cancelled
+        std::shared_ptr<std::atomic<bool>> cancelled,
+        std::chrono::milliseconds timeout
     );
 
     /**

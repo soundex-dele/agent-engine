@@ -26,6 +26,8 @@ struct TransferState {
     std::string body;                                  // accumulated response body
     std::map<std::string, std::string> headers;        // lowercased header map
     std::string requestId;                             // x-request-id value
+    IHttpClient::StreamCallback streamCallback;
+    bool callbackAborted = false;
 };
 
 int progressCallback(void* userdata, curl_off_t, curl_off_t,
@@ -45,6 +47,11 @@ size_t writeCallback(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* state = static_cast<TransferState*>(userdata);
     const size_t total = size * nmemb;
     state->body.append(ptr, total);
+    if (state->streamCallback &&
+        !state->streamCallback(std::string_view(ptr, total))) {
+        state->callbackAborted = true;
+        return 0;
+    }
     return total;
 }
 
@@ -97,12 +104,16 @@ size_t headerCallback(char* ptr, size_t size, size_t nmemb, void* userdata) {
 // ----------------------------------------------------------------------------
 // CurlHttpClient::post
 // ----------------------------------------------------------------------------
-Result<HttpResponse> CurlHttpClient::post(const HttpRequest& request) {
+namespace {
+
+Result<HttpResponse> performPost(const HttpRequest& request,
+                                 IHttpClient::StreamCallback callback) {
     if (request.isCancelled && request.isCancelled()) {
         return Result<HttpResponse>::failure(
             AgentError(ErrorCode::Cancelled, "request cancelled", false));
     }
     TransferState state;
+    state.streamCallback = std::move(callback);
 
     CURL* curl = curl_easy_init();
     if (curl == nullptr) {
@@ -155,6 +166,10 @@ Result<HttpResponse> CurlHttpClient::post(const HttpRequest& request) {
 
     if (res != CURLE_OK) {
         curl_easy_cleanup(curl);
+        if (state.callbackAborted) {
+            return Result<HttpResponse>::failure(
+                AgentError(ErrorCode::Cancelled, "stream callback aborted", false));
+        }
         if (res == CURLE_ABORTED_BY_CALLBACK &&
             request.isCancelled && request.isCancelled()) {
             return Result<HttpResponse>::failure(
@@ -174,6 +189,17 @@ Result<HttpResponse> CurlHttpClient::post(const HttpRequest& request) {
     resp.requestId = std::move(state.requestId);
 
     return Result<HttpResponse>::success(std::move(resp));
+}
+
+}  // namespace
+
+Result<HttpResponse> CurlHttpClient::post(const HttpRequest& request) {
+    return performPost(request, {});
+}
+
+Result<HttpResponse> CurlHttpClient::postStream(
+    const HttpRequest& request, StreamCallback callback) {
+    return performPost(request, std::move(callback));
 }
 
 // ----------------------------------------------------------------------------

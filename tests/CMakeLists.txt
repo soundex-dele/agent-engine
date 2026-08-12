@@ -9,6 +9,8 @@ add_executable(agent_engine_tests
     anthropic_streaming_test.cpp
     skills_test.cpp
     permission_flow_test.cpp
+    transcript_store_test.cpp
+    tool_orchestrator_test.cpp
 )
 target_link_libraries(agent_engine_tests PRIVATE
     agent_engine GTest::gtest GTest::gtest_main)

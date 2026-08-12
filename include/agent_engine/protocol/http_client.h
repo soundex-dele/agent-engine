@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "agent_engine/protocol/result.h"
 
@@ -51,6 +52,8 @@ struct HttpResponse {
 // intentionally minimal: a single POST method returning Result<HttpResponse>.
 class IHttpClient {
 public:
+    using StreamCallback = std::function<bool(std::string_view)>;
+
     virtual ~IHttpClient() = default;
 
     // Perform an HTTP POST. On a transport-level failure (e.g. curl error),
@@ -59,6 +62,20 @@ public:
     // status code), returns a successful Result carrying the HttpResponse;
     // the caller is responsible for inspecting the status code.
     virtual Result<HttpResponse> post(const HttpRequest& request) = 0;
+
+    // Stream response bytes as they arrive. Returning false from the callback
+    // aborts the transfer. Implementations that do not provide native
+    // streaming retain source compatibility through this buffered fallback.
+    virtual Result<HttpResponse> postStream(const HttpRequest& request,
+                                            StreamCallback callback) {
+        auto response = post(request);
+        if (response.ok() && callback &&
+            !callback(response.value().body)) {
+            return Result<HttpResponse>::failure(
+                AgentError(ErrorCode::Cancelled, "stream callback aborted", false));
+        }
+        return response;
+    }
 };
 
 // ============================================================================

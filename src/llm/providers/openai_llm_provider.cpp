@@ -1,6 +1,7 @@
 #include "agent_engine/llm/providers/openai_llm_provider.h"
 
 #include <chrono>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -22,6 +23,117 @@ namespace {
 // sequence is deterministic (the jitter is effectively `attempt`).
 constexpr int kRetryBaseMs = 200;
 constexpr int kRetryCapMs = 8000;
+
+struct StreamingToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments;
+};
+
+struct OpenAIStreamState {
+    std::string buffer;
+    std::string content;
+    std::string model;
+    std::string finishReason;
+    TokenUsage usage;
+    std::map<std::size_t, StreamingToolCall> tools;
+    bool sawEvent = false;
+    bool done = false;
+    bool failed = false;
+    std::string error;
+};
+
+void consumeOpenAIEvent(const std::string& data, OpenAIStreamState& state,
+                        const LLMProvider::StreamCallback& callback) {
+    if (data == "[DONE]") {
+        state.done = true;
+        return;
+    }
+    nlohmann::json event;
+    try {
+        event = nlohmann::json::parse(data);
+    } catch (const std::exception& e) {
+        state.failed = true;
+        state.error = std::string("invalid OpenAI SSE JSON: ") + e.what();
+        return;
+    }
+    state.sawEvent = true;
+    if (event.contains("error")) {
+        state.failed = true;
+        const auto& error = event["error"];
+        state.error = error.is_object() ? error.value("message", "OpenAI stream error")
+                                       : "OpenAI stream error";
+        return;
+    }
+    if (event.contains("model") && event["model"].is_string()) {
+        state.model = event["model"].get<std::string>();
+    }
+    if (event.contains("usage") && event["usage"].is_object()) {
+        const auto& usage = event["usage"];
+        state.usage.prompt_tokens = usage.value("prompt_tokens", 0);
+        state.usage.completion_tokens = usage.value("completion_tokens", 0);
+        state.usage.total_tokens = usage.value("total_tokens", 0);
+    }
+    if (!event.contains("choices") || !event["choices"].is_array() ||
+        event["choices"].empty()) {
+        return;
+    }
+    const auto& choice = event["choices"][0];
+    if (choice.contains("finish_reason") && choice["finish_reason"].is_string()) {
+        state.finishReason = choice["finish_reason"].get<std::string>();
+    }
+    if (!choice.contains("delta") || !choice["delta"].is_object()) {
+        return;
+    }
+    const auto& delta = choice["delta"];
+    if (delta.contains("content") && delta["content"].is_string()) {
+        const std::string text = delta["content"].get<std::string>();
+        state.content += text;
+        if (callback && !text.empty()) {
+            LLMProvider::StreamChunk chunk;
+            chunk.content = text;
+            chunk.model = state.model;
+            callback(chunk);
+        }
+    }
+    if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
+        for (const auto& item : delta["tool_calls"]) {
+            if (!item.is_object()) continue;
+            const std::size_t index = item.value("index", state.tools.size());
+            auto& tool = state.tools[index];
+            if (item.contains("id") && item["id"].is_string()) {
+                tool.id = item["id"].get<std::string>();
+            }
+            if (item.contains("function") && item["function"].is_object()) {
+                const auto& function = item["function"];
+                if (function.contains("name") && function["name"].is_string()) {
+                    tool.name += function["name"].get<std::string>();
+                }
+                if (function.contains("arguments") &&
+                    function["arguments"].is_string()) {
+                    tool.arguments += function["arguments"].get<std::string>();
+                }
+            }
+        }
+    }
+}
+
+void consumeOpenAIBytes(std::string_view bytes, OpenAIStreamState& state,
+                        const LLMProvider::StreamCallback& callback) {
+    state.buffer.append(bytes.data(), bytes.size());
+    for (;;) {
+        const auto newline = state.buffer.find('\n');
+        if (newline == std::string::npos) return;
+        std::string line = state.buffer.substr(0, newline);
+        state.buffer.erase(0, newline + 1);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("data:", 0) != 0) continue;
+        std::string data = line.substr(5);
+        if (!data.empty() && data.front() == ' ') data.erase(0, 1);
+        consumeOpenAIEvent(data, state, callback);
+        if (state.failed || state.done) return;
+    }
+}
 
 }  // namespace
 
@@ -267,30 +379,8 @@ OpenAILlmProvider::Response OpenAILlmProvider::chatStream(
     StreamCallback callback,
     const std::string& system,
     const std::vector<ToolDefinition>& tools) {
-    // The OpenAI endpoint is non-streaming here; synthesize a deterministic
-    // single content chunk followed by a done chunk from the full Response.
-    LOG_INFO("AgentEngine", "[OpenAILlmProvider] chatStream: synthesizing stream from a single non-streaming call ("
-                               << messages.size() << " message(s), " << tools.size()
-                               << " tool(s))");
-    auto response = chat(messages, system, tools);
-    if (callback) {
-        StreamChunk contentChunk;
-        contentChunk.content = response.content;
-        contentChunk.model = response.model;
-        contentChunk.is_done = false;
-        contentChunk.success = response.success;
-        contentChunk.error_message = response.error_message;
-        callback(contentChunk);
-
-        StreamChunk doneChunk;
-        doneChunk.is_done = true;
-        doneChunk.finish_reason = response.finish_reason;
-        doneChunk.token_usage = response.token_usage;
-        doneChunk.success = response.success;
-        doneChunk.error_message = response.error_message;
-        callback(doneChunk);
-    }
-    return response;
+    return streamAndMap(messages, std::move(callback), system, tools,
+                        RequestContext{});
 }
 
 OpenAILlmProvider::Response OpenAILlmProvider::chatStreamWithContext(
@@ -299,28 +389,131 @@ OpenAILlmProvider::Response OpenAILlmProvider::chatStreamWithContext(
     const std::string& system,
     const std::vector<ToolDefinition>& tools,
     const RequestContext& context) {
-    LOG_INFO("AgentEngine", "[OpenAILlmProvider] chatStreamWithContext: synthesizing stream with context (request_id="
-                               << context.request_id << ", " << messages.size()
-                               << " message(s), " << tools.size() << " tool(s))");
-    auto response = chatWithContext(messages, system, tools, context);
-    if (callback && !context.isCancellationRequested()) {
-        StreamChunk contentChunk;
-        contentChunk.content = response.content;
-        contentChunk.model = response.model;
-        contentChunk.is_done = false;
-        contentChunk.success = response.success;
-        contentChunk.error_message = response.error_message;
-        callback(contentChunk);
+    return streamAndMap(messages, std::move(callback), system, tools, context);
+}
 
-        StreamChunk doneChunk;
-        doneChunk.is_done = true;
-        doneChunk.finish_reason = response.finish_reason;
-        doneChunk.token_usage = response.token_usage;
-        doneChunk.success = response.success;
-        doneChunk.error_message = response.error_message;
-        callback(doneChunk);
+OpenAILlmProvider::Response OpenAILlmProvider::streamAndMap(
+    const std::vector<Message>& messages, StreamCallback callback,
+    const std::string& system, const std::vector<ToolDefinition>& tools,
+    const RequestContext& context) {
+    Response result;
+    result.model = m_config.model;
+    if (m_apiKey.empty()) {
+        result.success = false;
+        result.error_message = "OPENAI_API_KEY not set";
+        return result;
     }
-    return response;
+    if (context.isCancellationRequested()) {
+        result.success = false;
+        result.error_message = "request cancelled";
+        return result;
+    }
+
+    ChatCompletionRequest request;
+    request.model = m_config.model;
+    request.maxCompletionTokens = m_config.max_tokens;
+    if (!system.empty()) request.messages.emplace_back(MessageRole::SYSTEM, system);
+    request.messages.insert(request.messages.end(), messages.begin(), messages.end());
+    request.tools = tools;
+    auto requestJson = ChatCompletionCodec::encodeRequest(request);
+    requestJson["stream"] = true;
+    requestJson["stream_options"] = {{"include_usage", true}};
+
+    HttpRequest httpRequest;
+    httpRequest.url = endpointUrl();
+    httpRequest.headers = {{"Authorization", "Bearer " + m_apiKey},
+                           {"Content-Type", "application/json"},
+                           {"Accept", "text/event-stream"}};
+    httpRequest.body = requestJson.dump();
+    httpRequest.timeoutMs = m_timeoutMs;
+    httpRequest.isCancelled = context.is_cancelled;
+
+    OpenAIStreamState state;
+    auto response = m_http->postStream(
+        httpRequest, [&](std::string_view bytes) {
+            if (context.isCancellationRequested()) return false;
+            try {
+                consumeOpenAIBytes(bytes, state, callback);
+            } catch (const std::exception& e) {
+                state.failed = true;
+                state.error = std::string("OpenAI stream callback failed: ") + e.what();
+            } catch (...) {
+                state.failed = true;
+                state.error = "OpenAI stream callback failed";
+            }
+            return !state.failed && !context.isCancellationRequested();
+        });
+
+    if (state.failed) {
+        result.success = false;
+        result.error_message = state.error;
+    } else if (!response.ok()) {
+        result.success = false;
+        result.error_message = response.error().message;
+    } else if (response.value().status != 200) {
+        result.success = false;
+        result.error_message = decodeOpenAIError(response.value()).message;
+    } else if (!state.sawEvent) {
+        // Compatibility with buffered transports that return a normal JSON
+        // response from postStream's default fallback.
+        try {
+            auto decoded = ChatCompletionCodec::decodeResponse(
+                nlohmann::json::parse(response.value().body));
+            if (!decoded.ok()) {
+                result.success = false;
+                result.error_message = decoded.error().message;
+            } else {
+                const auto& value = decoded.value();
+                result.content = value.assistantContent();
+                result.finish_reason = value.finishReason;
+                result.token_usage = value.usage;
+                for (const auto& message : value.messages) {
+                    if (!message.tool_name.empty()) {
+                        result.tool_calls.push_back({message.tool_name,
+                                                     message.tool_input,
+                                                     message.tool_call_id});
+                    }
+                }
+                if (callback && !result.content.empty()) {
+                    StreamChunk chunk;
+                    chunk.content = result.content;
+                    chunk.model = result.model;
+                    callback(chunk);
+                }
+            }
+        } catch (const std::exception& e) {
+            result.success = false;
+            result.error_message = e.what();
+        }
+    } else {
+        result.content = std::move(state.content);
+        result.model = state.model.empty() ? m_config.model : std::move(state.model);
+        result.finish_reason = std::move(state.finishReason);
+        result.token_usage = state.usage;
+        for (auto& [index, tool] : state.tools) {
+            (void)index;
+            result.tool_calls.push_back(
+                {std::move(tool.name), std::move(tool.arguments), std::move(tool.id)});
+        }
+    }
+
+    if (context.isCancellationRequested()) {
+        result.success = false;
+        result.content.clear();
+        result.tool_calls.clear();
+        result.error_message = "request cancelled";
+    }
+    if (callback && !context.isCancellationRequested()) {
+        StreamChunk done;
+        done.is_done = true;
+        done.model = result.model;
+        done.finish_reason = result.finish_reason;
+        done.token_usage = result.token_usage;
+        done.success = result.success;
+        done.error_message = result.error_message;
+        callback(done);
+    }
+    return result;
 }
 
 // ----------------------------------------------------------------------------

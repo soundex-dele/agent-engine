@@ -24,6 +24,8 @@ public:
     ~CurlHttpClient() override = default;
 
     Result<HttpResponse> post(const HttpRequest& request) override;
+    Result<HttpResponse> postStream(const HttpRequest& request,
+                                    StreamCallback callback) override;
 };
 
 }  // namespace agent_engine
